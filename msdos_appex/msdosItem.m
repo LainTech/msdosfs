@@ -312,11 +312,17 @@
         self.numberOfClusters = 1;
     }
 
-    self.maxShortNameIndex = 0;
-
+    self.nextShortNameGeneration = isRoot ? 0 : NUM_DOT_ENTRIES;
     return self;
 }
 
+-(NSError *)reclaim:(bool)isInactive
+{
+    if (!isInactive) {
+        self.shortNames = nil;
+    }
+    return [super reclaim:isInactive];
+}
 
 #pragma mark DirOps methods
 
@@ -579,7 +585,9 @@
 						}
 					} else {
 						/* This short-name entry is a stand-alone entry. */
-                        unistrName.length = msdosfs_dos2unicodefn((u_char *)currentDirEntry->deName, unistrName.chars, currentDirEntry->deLowerCase);
+                        if (!(options & iterateDirOptionShortNamesOnly)) {
+                            unistrName.length = msdosfs_dos2unicodefn((u_char *)currentDirEntry->deName, unistrName.chars, currentDirEntry->deLowerCase);
+                        }
 						dirEntryData.numberOfDirEntries = 1;
 					}
                     [dirEntryData setData:[NSMutableData dataWithBytes:currentDirEntry length:sizeof(struct dosdirentry)]];
@@ -588,9 +596,13 @@
                     dirEntryData.firstEntryOffsetInDir = dirEntryOffset;
 					[longNameCtx invalidate];
 					dirEntryType type = (currentDirEntry->deAttributes & ATTR_VOLUME) ? FATDirEntryVolName : FATDirEntryFound;
-                    status = reply(nil, type, dirEntryOffset, &unistrName, dirEntryData);
+                    status = reply(nil, type, dirEntryOffset,
+                                   (options & iterateDirOptionShortNamesOnly) ? NULL : &unistrName, dirEntryData);
 				} else {
 
+                    if (options & iterateDirOptionShortNamesOnly) {
+                        continue;
+                    }
 					// if we got here, we must have found a long name entry
 					struct winentry *longNameEntry = (struct winentry *)currentDirEntry;
 					bool isFirstEntryInSet;
@@ -650,63 +662,57 @@
     [dirBlock releaseBlock];
 }
 
-/**
- Iterate the directory, find the first available generation number for the given shortname.
- */
--(NSError *)generateUniqueShortName:(uint8_t*)shortName
-                        offsetInDir:(uint64_t)offsetInDir
+/* Build the index once under the directory's serial queue. LFN text
+ * cannot tell us which 11 bytes a different FAT implementation stored. */
+-(NSError * _Nullable)loadShortNames
 {
-    /*
-     * We need to use a generation number so the short name will be unique within the directory.
-     * So we should make sure that our short name (combined with the new generation number)
-     * doesn't exist in the directory, which require us to scan the whole directory for each
-     * number, until we find a unique one.
-     * Therefore, to not hurt performance, we start with a generation number derived from the
-     * file's direntry location within the directory, which is unlikely to collide.
-     * In case it does collide, we continue incrementally looking for a unique number.
-     * (we wrap-around at MAX_AMOUNT_OF_SHORT_GENERATION_NUM to try all possible numbers).
-     */
-    uint32_t startGenerationNum = (uint32_t)(offsetInDir / sizeof(struct dosdirentry)) % MAX_AMOUNT_OF_SHORT_GENERATION_NUM;
-    __block bool isShortNameUnique = false;
-    __block NSError *nsError = nil;
-    uint32_t generationNum = 0;
-    int genError = 0;
-
-    for (generationNum = startGenerationNum;
-         generationNum < MAX_AMOUNT_OF_SHORT_GENERATION_NUM + startGenerationNum;
-         generationNum++) {
-        genError = msdosfs_apply_generation_to_short_name(shortName, generationNum % MAX_AMOUNT_OF_SHORT_GENERATION_NUM);
-        if (genError) {
-            os_log_error(OS_LOG_DEFAULT, "%s: Couldn't apply generation number (%d) to short name (%s). error = %d.",
-                         __FUNCTION__, generationNum, shortName, genError);
-            return fs_errorForPOSIXError(genError);
+    if (self.shortNames) {
+        return nil;
+    }
+    NSCountedSet<NSData *> *names = [[NSCountedSet alloc] init];
+    if (!names) {
+        return fs_errorForPOSIXError(ENOMEM);
+    }
+    __block NSError *scanError = nil;
+    [self iterateFromOffset:0
+                    options:iterateDirOptionShortNamesOnly
+               replyHandler:^iterateDirStatus(NSError *error, dirEntryType result,
+                                              uint64_t offset, struct unistr255 *name,
+                                              DirEntryData *entry) {
+        if (error || result == FATDirEntryEmpty) {
+            scanError = error;
+            return iterateDirStop;
         }
-        [self isShortNameUniqueInDir:shortName
-                        replyHandler:^(NSError * _Nullable lookupError, bool isUnique) {
-            if (lookupError) {
-                os_log_error(OS_LOG_DEFAULT, "%s: short name lookup failed with error = %@.", __FUNCTION__, lookupError);
-                nsError = lookupError;
-            } else {
-                isShortNameUnique = isUnique;
-            }
-        }];
-        if (nsError) {
-            return nsError;
-        } else if (isShortNameUnique) {
-            /* Found a unique short name. */
-            break;
+        if (result == FATDirEntryFound) {
+            [names addObject:[NSData dataWithBytes:entry.data.bytes length:SHORT_NAME_LEN]];
+        }
+        return iterateDirContinue;
+    }];
+    if (!scanError) {
+        self.shortNames = names;
+    }
+    return scanError;
+}
+
+-(NSError * _Nullable)generateUniqueShortName:(uint8_t *)shortName
+{
+    uint8_t candidate[SHORT_NAME_LEN];
+    uint32_t generation = self.nextShortNameGeneration;
+    for (uint32_t i = 0; i < MAX_AMOUNT_OF_SHORT_GENERATION_NUM; i++) {
+        /* Rebuild from the original stem when the digit count changes. */
+        memcpy(candidate, shortName, SHORT_NAME_LEN);
+        int error = msdosfs_apply_generation_to_short_name(candidate, generation);
+        if (error) {
+            return fs_errorForPOSIXError(error);
+        }
+        generation = (generation + 1) % MAX_AMOUNT_OF_SHORT_GENERATION_NUM;
+        if (![self.shortNames containsObject:[NSData dataWithBytes:candidate length:SHORT_NAME_LEN]]) {
+            memcpy(shortName, candidate, SHORT_NAME_LEN);
+            self.nextShortNameGeneration = generation;
+            return nil;
         }
     }
-    if (!isShortNameUnique) {
-        os_log_error(OS_LOG_DEFAULT, "%s: Couldn't find a unique generation number for shortname creation.", __func__);
-        return fs_errorForPOSIXError(EINVAL);
-    }
-
-    if (generationNum > self.maxShortNameIndex) {
-        self.maxShortNameIndex = generationNum;
-    }
-
-    return nsError;
+    return fs_errorForPOSIXError(ENOSPC);
 }
 
 -(void)createEntrySetForName:(struct unistr255)unistrName
@@ -723,34 +729,19 @@
 	uint8_t shortName[SHORT_NAME_LEN];
 	memset(shortName, 0x20, SHORT_NAME_LEN);
 
-	// Determine the number of consecutive directory entries we'll need.
-	int shortNameKind = msdosfs_unicode_to_dos_name(unistrName.chars, unistrName.length, shortName, &lowerCaseFlags);
-
-	if (shortNameKind == 3) {
-		/*
-		 * shortNameKind != 3 means that the short name is case-insensitively
-		 * equal to the long name, so don't use a generation number.
-		 */
-		uint32_t generationNum = self.maxShortNameIndex;
-        int genError = 0;
-
-        if (generationNum > 0 && generationNum < MAX_AMOUNT_OF_SHORT_GENERATION_NUM) {
-            genError = msdosfs_apply_generation_to_short_name(shortName, generationNum);
-            if (genError) {
-                os_log_error(OS_LOG_DEFAULT, "%s: Couldn't apply generation number (%d) to short name (%s). error = %d.", __FUNCTION__, generationNum, shortName, genError);
-                return reply(fs_errorForPOSIXError(genError), nil);
-            }
-            self.maxShortNameIndex++;
-        } else {
-            if ([self generateUniqueShortName:shortName offsetInDir:offsetInDir]) {
-                os_log_error(OS_LOG_DEFAULT, "%s: Couldn't find a unique generation number for shortname creation.", __FUNCTION__);
-                return reply(fs_errorForPOSIXError(EINVAL), nil);
-            }
+    int kind = msdosfs_unicode_to_dos_name(unistrName.chars, unistrName.length, shortName, &lowerCaseFlags);
+    if (!kind) {
+        return reply(fs_errorForPOSIXError(ENAMETOOLONG), nil);
+    }
+    if (kind == 3) {
+        NSError *error = [self loadShortNames];
+        if (!error) {
+            error = [self generateUniqueShortName:shortName];
         }
-	}
-
-	/* If we got here we have a unique short name. Now create the entry. */
-
+        if (error) {
+            return reply(error, nil);
+        }
+    }
 	// Update lower case flags
     [dirEntryData setLowerCaseFlags:lowerCaseFlags];
 
@@ -865,7 +856,13 @@
             entryIdx++;
         }
     }];
-	return error;
+    if (error) {
+        /* A failed block write may have reached disk. */
+        self.shortNames = nil;
+    } else {
+        [self.shortNames addObject:[NSData dataWithBytes:dirEntryData.data.bytes length:SHORT_NAME_LEN]];
+    }
+    return error;
 }
 
 -(NSError *)writeDirEntryDataToDisk:(DirEntryData *)dirEntryData
@@ -911,6 +908,11 @@
         }
     }];
 
+    if (error) {
+        self.shortNames = nil;
+    } else {
+        [self.shortNames removeObject:[NSData dataWithBytes:forItem.entryData.data.bytes length:SHORT_NAME_LEN]];
+    }
     return error;
 }
 
@@ -1075,107 +1077,6 @@
     }
 }
 
-
-#pragma mark Internal methods
-
--(uint32_t)getGenerationNumberOfName:(struct unistr255 *)name
-{
-    unsigned long generationNumber = 0;
-    char *ptr = NULL;
-    int index = name->length - 1;
-
-    if (name == NULL || name->length < 1) {
-        return 0;
-    }
-    /*
-     * We know that short name is formatted as follows:
-     * shortname~generationnumber
-     * Go backwards until we find the last ~, what we have before it is the
-     * generation number.
-     */
-    while(name->chars[index] != '~' && index > 0) {
-        index--;
-    }
-
-    if (index == 0) {
-        return 0;
-    }
-
-    ptr = (char*)name->chars + index;
-    if (ptr != NULL) {
-        generationNumber = strtol(ptr, NULL, 10);
-    }
-
-    return (uint32_t)generationNumber;
-}
-
-/**
- Whether or not the given short-name already exists in the directory.
- This method also initializes the directory's maxShortNameIndex for future uses
- as it already iterates the dir entries.
- */
--(void)isShortNameUniqueInDir:(uint8_t *)shortName
-                 replyHandler:(void (^)(NSError * _Nullable error, bool isUnique))reply
-{
-    __block NSError *iterateDirError = nil;
-    __block bool foundDirEntry = false;
-    __block uint32_t maxGenNum = 0;
-
-    [self iterateFromOffset:0
-                    options:0
-               replyHandler:^iterateDirStatus(NSError * _Nonnull error,
-                                              dirEntryType result,
-                                              uint64_t dirEntryOffset,
-                                              struct unistr255 * _Nullable name,
-                                              DirEntryData * _Nullable dirEntryData) {
-        if (error) {
-            iterateDirError = error;
-            return iterateDirStop;
-        }
-        if (result == FATDirEntryFound) {
-            if (self.maxShortNameIndex < MAX_AMOUNT_OF_SHORT_GENERATION_NUM) {
-                uint32_t tempGenNum = [self getGenerationNumberOfName:name];
-                if (tempGenNum > maxGenNum) {
-                    maxGenNum = tempGenNum;
-                }
-            }
-            struct dosdirentry *dosDirEntry = (struct dosdirentry *)dirEntryData.data.bytes;
-            if(!memcmp(shortName, dosDirEntry->deName, SHORT_NAME_LEN)) {
-                foundDirEntry = true;
-                if (self.maxShortNameIndex == 0) {
-                    /*
-                     * If we don't have a max generation number, continue
-                     * iterating the directory to find it.
-                     */
-                    return iterateDirContinue;
-                } else {
-                    /*
-                     * maxShortNameIndex wrapped around, we don't need to set
-                     * it. Just find the first free available generation number
-                     * for this short name.
-                     */
-                    reply(nil, false);
-                    return iterateDirStop;
-                }
-            }
-        } else if (result == FATDirEntryEmpty) {
-            /* There are no dir entries after an empty one. */
-            return iterateDirStop;
-        }
-        return iterateDirContinue;
-    }];
-
-    if (self.maxShortNameIndex == 0) {
-        self.maxShortNameIndex = maxGenNum;
-    }
-
-    if (iterateDirError) {
-        os_log_error(OS_LOG_DEFAULT, "%s: Failed to iterate directory. Error = %@.", __func__, iterateDirError);
-        reply(iterateDirError, false);
-    }
-
-    reply(nil, !foundDirEntry);
-}
 
 @end
 

@@ -24,12 +24,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface MsdosDirItem: DirItem
 
-/*
- * Instead of iterate the directory for every shortname looking for the next
- * available generation number, use a single counter for the entire directory.
- * If we wrap around, iterate the directory next time.
- */
-@property uint32_t maxShortNameIndex;
+/* Count existing duplicates so deleting one cannot free the other alias. */
+@property (nonatomic, strong, nullable) NSCountedSet<NSData *> *shortNames;
+@property (nonatomic) uint32_t nextShortNameGeneration;
 
 @end
 

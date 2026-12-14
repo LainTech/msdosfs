@@ -21,6 +21,7 @@ typedef NS_ENUM(uint8_t, dirEntryType) {
 };
 
 typedef NS_OPTIONS(uint32_t, iterateDirOptions) {
+    iterateDirOptionShortNamesOnly = 2, // Ignore LFN slots when scanning raw aliases
     iterateDirOptionSkipDotEntries  = 1, // Don't call the reply block for '.' and '..' dir entries
 };
 
