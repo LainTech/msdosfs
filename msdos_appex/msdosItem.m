@@ -715,6 +715,42 @@
     return fs_errorForPOSIXError(ENOSPC);
 }
 
+-(NSError * _Nullable)chooseShortName:(uint8_t *)shortName
+                                 kind:(int)kind
+                               source:(DirEntryData * _Nullable)source
+                            replacing:(DirEntryData * _Nullable)target
+                        needsLongName:(bool *)needsLongName
+{
+    *needsLongName = kind != 1;
+    if (kind == 1 && shortName[0] == '.') {
+        /* Only the internal creation of dot entries takes this path. */
+        return nil;
+    }
+    NSError *error = [self loadShortNames];
+    if (error) {
+        return error;
+    }
+    if (kind != 3) {
+        NSData *key = [NSData dataWithBytes:shortName length:SHORT_NAME_LEN];
+        NSUInteger count = [self.shortNames countForObject:key];
+        if (!count || (count == 1 && target && !memcmp(shortName, target.data.bytes, SHORT_NAME_LEN))) {
+            return nil;
+        }
+        /* Never release another entry's claim on a duplicated alias. */
+        if (count != 1 || !source || memcmp(shortName, source.data.bytes, SHORT_NAME_LEN)) {
+            return fs_errorForPOSIXError(EEXIST);
+        }
+        if (kind == 1 && source.numberOfDirEntries == 1 && !target) {
+            /* The rename path updates the case flags in place. */
+            return nil;
+        }
+        /* The source remains live until rename commits. Preserve the requested
+         * spelling in an LFN while the two entries coexist. */
+        *needsLongName = true;
+    }
+    return [self generateUniqueShortName:shortName];
+}
+
 -(void)createEntrySetForName:(struct unistr255)unistrName
                     itemType:(FSItemType)itemType
                 firstCluster:(uint32_t)firstCluster
@@ -734,17 +770,14 @@
     if (!kind) {
         return reply(fs_errorForPOSIXError(ENAMETOOLONG), nil);
     }
-    if (kind == 3) {
-        NSError *error = [self loadShortNames];
-        if (!error) {
-            error = [self generateUniqueShortName:shortName];
-        }
-        if (error) {
-            return reply(error, nil);
-        }
+    bool needsLongName;
+    NSError *error = [self chooseShortName:shortName kind:kind source:source
+                               replacing:target needsLongName:&needsLongName];
+    if (error) {
+        return reply(error, nil);
     }
     dirEntryData.numberOfDirEntries = 1;
-    if (kind != 1) {
+    if (needsLongName) {
         lowerCaseFlags = 0;
         dirEntryData.numberOfDirEntries += msdosfs_winSlotCnt(unistrName.chars, unistrName.length);
     }
