@@ -1503,7 +1503,9 @@ exit:
                                                   DirEntryData * _Nonnull dirEntryData) {
                     if (dirLookupError) {
                         err = dirLookupError;
-                    } else {
+                    } else if (sourceDirItem != dstDirItem ||
+                               dirEntryData.firstEntryOffsetInDir != sourceDirEntryData.firstEntryOffsetInDir) {
+                        /* A case-only lookup can return the source even without overItem. */
                         overFatItem = [self createFATItemWithParent:dstDirItem
                                                                name:destinationName
                                                        dirEntryData:dirEntryData];
@@ -1565,6 +1567,26 @@ exit:
                                   unicodeName:&unicodeName
                                         entry:&preparedEntry];
         if (err) {
+            goto exit;
+        }
+
+        /* A case change between two plain 8.3 spellings needs no new slot.
+         * The folded name, physical offset and alias cache key stay valid. */
+        if (!overFatItem && sourceDirItem == dstDirItem &&
+            sourceDirEntryData.numberOfDirEntries == 1 && preparedEntry.numberOfDirEntries == 1 &&
+            !memcmp(sourceDirEntryData.data.bytes, preparedEntry.data.bytes, SHORT_NAME_LEN)) {
+            struct dosdirentry *original = sourceDirEntryData.data.mutableBytes;
+            const struct dosdirentry *updated = preparedEntry.data.bytes;
+            uint8_t oldFlags = original->deLowerCase;
+            original->deLowerCase = updated->deLowerCase;
+            err = [sourceDirItem writeDirEntryDataToDisk:sourceDirEntryData];
+            if (err) {
+                original->deLowerCase = oldFlags;
+            } else {
+                sourceFatItem.name = destinationName;
+                sourceDirItem.dirVersion++;
+                [sourceDirItem updateModificationTimeOnCreateRemove];
+            }
             goto exit;
         }
 
