@@ -64,7 +64,8 @@ NS_ASSUME_NONNULL_BEGIN
  @param itemType new item type
  @param firstCluster first cluster of the new item
  @param attrs new item attributes
- @param offsetInDir offset in dir for the new entry-set
+ @param source source entry for a rename within this directory
+ @param target entry that will be removed before the write
  @param hidden true if the file is hidden, false o.w
  @param reply In case of success, calls reply with error = nil and the created dirEntryData object.
     In case of an error, calls reply with error != nil, and dirEntryData = nil.
@@ -73,7 +74,8 @@ NS_ASSUME_NONNULL_BEGIN
                     itemType:(FSItemType)itemType
                 firstCluster:(uint32_t)firstCluster
                        attrs:(FSItemAttributes *)attrs
-                 offsetInDir:(uint64_t)offsetInDir
+                      source:(DirEntryData * _Nullable)source
+                   replacing:(DirEntryData * _Nullable)target
                       hidden:(bool)hidden
                 replyHandler:(void (^)(NSError * _Nullable error,
                                        DirEntryData * _Nullable dirEntryData))reply;
@@ -156,6 +158,21 @@ NS_ASSUME_NONNULL_BEGIN
              firstDataCluster:(uint32_t)firstDataCluster
                  replyHandler:(void (^)(NSError * _Nullable error,
                                         uint64_t offsetInDir))reply;
+
+/* Keep preparation and insertion on the same directory queue. Rename
+ * validates the alias before it unlinks the destination. */
+-(NSError * _Nullable)prepareDirEntryNamed:(FSFileName *)name
+                                     type:(FSItemType)type
+                               attributes:(FSItemAttributes *)attrs
+                         firstDataCluster:(uint32_t)firstDataCluster
+                                   source:(DirEntryData * _Nullable)source
+                                replacing:(DirEntryData * _Nullable)target
+                              unicodeName:(struct unistr255 *)unicodeName
+                                    entry:(DirEntryData * _Nullable * _Nonnull)entry;
+
+-(void)writeNewDirEntry:(DirEntryData *)newEntryData
+                   name:(struct unistr255)unistrName
+           replyHandler:(void (^)(NSError * _Nullable, uint64_t))reply;
 
 /**
  Iterate over dir entries and write their updated contents to disk if requested.

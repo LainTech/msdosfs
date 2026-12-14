@@ -1444,7 +1444,8 @@ exit:
         __block NSError *err = nil;
         DirItem *overDirItem = nil;
         DirItem *dirFromItem = nil;
-        bool isFromSymlink;
+        DirEntryData *preparedEntry = nil;
+        struct unistr255 unicodeName;
 
         if (sourceDirEntryData.type == FSItemTypeDirectory) {
             /*
@@ -1551,7 +1552,23 @@ exit:
                     goto exit;
                 }
             }
+        }
 
+        /* The directory queues are held. Complete alias lookup before
+         * removing the destination, including when its alias can be reused. */
+        err = [dstDirItem prepareDirEntryNamed:destinationName
+                                         type:[SymLinkItem dynamicCast:sourceItem] ? FSItemTypeSymlink : sourceDirEntryData.type
+                                   attributes:sourceAttr
+                             firstDataCluster:sourceFatItem.firstCluster
+                                       source:sourceDirItem == dstDirItem ? sourceDirEntryData : nil
+                                    replacing:toDirEntryData
+                                  unicodeName:&unicodeName
+                                        entry:&preparedEntry];
+        if (err) {
+            goto exit;
+        }
+
+        if (overFatItem) {
             // Update directory version.
             dstDirItem.dirVersion++;
 
@@ -1593,16 +1610,9 @@ exit:
             }
         }
 
-        // Perform the switch
-        // write new entry in destination directory
-        isFromSymlink = [SymLinkItem dynamicCast:sourceItem] ? true : false;
-        /* Create dir entry in the destination directory. */
-        [dstDirItem createNewDirEntryNamed:destinationName
-                                      type:(isFromSymlink) ? FSItemTypeSymlink : sourceDirEntryData.type
-                                attributes:sourceAttr
-                          firstDataCluster:sourceFatItem.firstCluster
-                              replyHandler:^(NSError * _Nullable error,
-                                             uint64_t offsetInDir) {
+        [dstDirItem writeNewDirEntry:preparedEntry
+                                name:unicodeName
+                        replyHandler:^(NSError * _Nullable error, uint64_t offsetInDir) {
             if (error) {
                 err = error;
             } else {

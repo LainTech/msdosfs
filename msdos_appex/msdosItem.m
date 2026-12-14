@@ -719,7 +719,8 @@
                     itemType:(FSItemType)itemType
                 firstCluster:(uint32_t)firstCluster
                        attrs:(FSItemAttributes *)attrs
-                 offsetInDir:(uint64_t)offsetInDir
+                      source:(DirEntryData * _Nullable)source
+                   replacing:(DirEntryData * _Nullable)target
                       hidden:(bool)hidden
                 replyHandler:(void (^)(NSError * _Nullable,
                                        DirEntryData * _Nullable))reply
@@ -742,6 +743,12 @@
             return reply(error, nil);
         }
     }
+    dirEntryData.numberOfDirEntries = 1;
+    if (kind != 1) {
+        lowerCaseFlags = 0;
+        dirEntryData.numberOfDirEntries += msdosfs_winSlotCnt(unistrName.chars, unistrName.length);
+    }
+
 	// Update lower case flags
     [dirEntryData setLowerCaseFlags:lowerCaseFlags];
 

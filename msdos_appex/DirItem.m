@@ -108,7 +108,8 @@
                     itemType:(FSItemType)itemType
                 firstCluster:(uint32_t)firstCluster
                        attrs:(FSItemAttributes *)attrs
-                 offsetInDir:(uint64_t)offsetInDir
+                      source:(DirEntryData * _Nullable)source
+                   replacing:(DirEntryData * _Nullable)target
                       hidden:(bool)hidden
                 replyHandler:(void (^)(NSError * _Nullable,
                                        DirEntryData * _Nullable))reply
@@ -448,11 +449,31 @@
                  replyHandler:(void (^)(NSError * _Nullable error,
                                         uint64_t offsetInDir))reply;
 {
+    struct unistr255 unicodeName;
+    DirEntryData *entry = nil;
+    NSError *error = [self prepareDirEntryNamed:name type:type attributes:attrs
+                              firstDataCluster:firstDataCluster source:nil replacing:nil
+                                   unicodeName:&unicodeName entry:&entry];
+    if (error) {
+        return reply(error, 0);
+    }
+    [self writeNewDirEntry:entry name:unicodeName replyHandler:reply];
+}
+
+-(NSError * _Nullable)prepareDirEntryNamed:(FSFileName *)name
+                                     type:(FSItemType)type
+                               attributes:(FSItemAttributes *)attrs
+                         firstDataCluster:(uint32_t)firstDataCluster
+                                   source:(DirEntryData * _Nullable)source
+                                replacing:(DirEntryData * _Nullable)target
+                              unicodeName:(struct unistr255 *)unicodeName
+                                    entry:(DirEntryData * _Nullable * _Nonnull)entry
+{
 	__block NSError *error = nil;
 
     if (![attrs isValid:FSItemAttributeMode] && (type != FSItemTypeDirectory)) {
 		os_log_error(OS_LOG_DEFAULT, "%s: Trying to create a file/symlink without a valid mode.", __func__);
-		return reply(fs_errorForPOSIXError(EINVAL), 0);
+		return fs_errorForPOSIXError(EINVAL);
 	}
 
 	// TODO: enable this check? (where should we get READ_ONLY_FA_FIELDS from?)
@@ -463,7 +484,7 @@
 
 	if (firstDataCluster != 0 && ![self.volume.systemInfo isClusterValid:firstDataCluster]) {
 		os_log_error(OS_LOG_DEFAULT, "%s: got an invalid first cluster (%u).", __func__, firstDataCluster);
-		return reply(fs_errorForPOSIXError(EINVAL), 0);
+		return fs_errorForPOSIXError(EINVAL);
 	}
 
 	// Convert the search name to UTF-16
@@ -479,25 +500,43 @@
 	}];
 	if (error) {
 		os_log_error(OS_LOG_DEFAULT, "%s: Couldn't convert name to unistr. Error = %@.", __func__, error);
-		return reply(error, 0);
+		return error;
 	}
 
-	// Calculate the amount of entries needed for this node.
-	__block uint32_t numOfDirEntries = 0;
-	[self.volume calcNumOfDirEntriesForName:unistrName
-                               replyHandler:^(NSError * _Nullable calcError,
-											  uint32_t numberOfEntries) {
-		if (calcError) {
-			error = calcError;
-		} else {
-			numOfDirEntries = numberOfEntries;
-		}
-	}];
+    // If the file name starts with ".", make it invisible on Windows.
+    bool hidden = (((char *)name.data.bytes)[0]  == '.');
+    __block DirEntryData *newEntryData = nil;
+    [self createEntrySetForName:unistrName
+                       itemType:type
+                   firstCluster:firstDataCluster
+                          attrs:attrs
+                         source:source
+                      replacing:target
+                         hidden:hidden
+                   replyHandler:^(NSError * _Nullable entrySetError,
+                                  DirEntryData * _Nullable dirEntryData) {
+        if (entrySetError) {
+            error = entrySetError;
+        } else {
+            newEntryData = dirEntryData;
+        }
+    }];
 	if (error) {
-		os_log_error(OS_LOG_DEFAULT, "%s: Couldn't calculate number of dir entries. Error = %@.", __func__, error);
-		return reply(error, 0);
+		os_log_error(OS_LOG_DEFAULT, "%s: Couldn't create dir entry-set. Error = %@.", __func__, error);
+		return error;
 	}
 
+    *unicodeName = unistrName;
+    *entry = newEntryData;
+    return nil;
+}
+
+-(void)writeNewDirEntry:(DirEntryData *)newEntryData
+                   name:(struct unistr255)unistrName
+           replyHandler:(void (^)(NSError * _Nullable, uint64_t))reply
+{
+    __block NSError *error = nil;
+    uint32_t numOfDirEntries = newEntryData.numberOfDirEntries;
 	// Find an offset in the directory which can hold (contiguously) the needed amount of entries.
     __block uint64_t startOffset = 0;
 	__block bool foundHolesInDir = false;
@@ -515,29 +554,6 @@
 		}
 	}];
 	if (error) {
-		return reply(error, 0);
-	}
-
-    // If the file name starts with ".", make it invisible on Windows.
-    bool hidden = (((char *)name.data.bytes)[0]  == '.');
-	// Create and write the new dir entries to disk.
-    __block DirEntryData *newEntryData = nil;
-    [self createEntrySetForName:unistrName
-                       itemType:type
-                   firstCluster:firstDataCluster
-                          attrs:attrs
-                    offsetInDir:startOffset
-                         hidden:hidden
-                   replyHandler:^(NSError * _Nullable entrySetError,
-                                  DirEntryData * _Nullable dirEntryData) {
-        if (entrySetError) {
-            error = entrySetError;
-        } else {
-            newEntryData = dirEntryData;
-        }
-    }];
-	if (error) {
-		os_log_error(OS_LOG_DEFAULT, "%s: Couldn't create dir entry-set. Error = %@.", __func__, error);
 		return reply(error, 0);
 	}
 
